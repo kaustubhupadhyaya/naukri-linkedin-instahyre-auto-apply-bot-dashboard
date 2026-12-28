@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -521,7 +522,7 @@ def linkedin(now: datetime) -> dict:
     return r
 
 
-def instahyre(acct: str, now: datetime, task: dict | None) -> dict:
+def instahyre(acct: str, now: datetime, task: dict | None | _TaskPending) -> dict:
     today = now.date()
     rows, runs = instahyre_rows(acct)
     cap = int(IH_CFG.get("daily_cap", 30))
@@ -562,6 +563,10 @@ def instahyre(acct: str, now: datetime, task: dict | None) -> dict:
         r.update(state="logged_out", word="Logged out", sign=True, detail=f"Signed out at {hhmm(t)}",
                  cause=[{"t": "The apply profile is signed out. Run "}, {"code": f"instahyre_apply.cmd setup {acct}"},
                         {"t": " and sign in there once."}])
+        return r
+    if task is _TASK_PENDING and not real_runs:
+        # the task-state query runs in the background and has not answered yet: say so, never "Switched off"
+        r.update(state="checking", word="Still being checked", detail="The scheduled task state is still being checked.")
         return r
     if task is None and not real_runs:
         r.update(state="switched_off", word="Switched off", detail="Dry runs only so far" if runs else "Not scheduled",
@@ -1029,21 +1034,63 @@ def refresh_rows(now: datetime) -> list[dict]:
 
 
 # ------------------------------------------------------------------ entry
+class _TaskPending:
+    """A task whose background query has not answered yet in this process (see cached_task)."""
+
+
+_TASK_PENDING = _TaskPending()
+TASK_NAMES = ("InstahyreApply",)
+TASK_MAX_AGE_S = 120
 _task_cache: dict[str, tuple[float, dict | None]] = {}
+_task_lock = threading.Lock()
+_task_fetching: set[str] = set()     # task names with a query running now
 
 
-def cached_task(name: str) -> dict | None:
-    hit = _task_cache.get(name)
-    if hit and time.time() - hit[0] < 120:
-        return hit[1]
-    info = task_info(name)
-    if info is None and hit and hit[1] is not None:
-        # 2026-10-08: a schtasks call that timed out on a busy PC used to be cached as "no task" for
-        # 120 s, and Instahyre showed "Switched off" while it was applying. Keep the last good answer.
-        _task_cache[name] = (time.time(), hit[1])
-        return hit[1]
-    _task_cache[name] = (time.time(), info)
-    return info
+def _fetch_task(name: str) -> None:
+    """One background schtasks query; its answer lands in _task_cache for the next status pass."""
+    try:
+        info = task_info(name)
+        with _task_lock:
+            hit = _task_cache.get(name)
+            if info is None and hit and hit[1] is not None:
+                # 2026-10-08: a schtasks call that timed out on a busy PC used to be cached as "no task" for
+                # 120 s, and Instahyre showed "Switched off" while it was applying. Keep the last good answer.
+                _task_cache[name] = (time.time(), hit[1])
+            else:
+                _task_cache[name] = (time.time(), info)
+    finally:
+        with _task_lock:
+            _task_fetching.discard(name)
+
+
+def refresh_task(name: str) -> bool:
+    """Starts a background query of the task now unless one is already running. True when one was started."""
+    with _task_lock:
+        if name in _task_fetching:
+            return False
+        _task_fetching.add(name)
+    threading.Thread(target=_fetch_task, args=(name,), name=f"task-{name}", daemon=True).start()
+    return True
+
+
+def warm_up() -> None:
+    """Called at launch: the first task-state queries start now in the background, so no request waits on schtasks."""
+    for name in TASK_NAMES:
+        refresh_task(name)
+
+
+def cached_task(name: str) -> dict | None | _TaskPending:
+    """The last answer for the task, never waiting on schtasks: a dict, None (what a failed query always meant), or
+    _TASK_PENDING until the first answer arrives. An answer older than 120 s is served as it is while one
+    background refresh runs; a query already running is never started twice."""
+    with _task_lock:
+        hit = _task_cache.get(name)
+    if hit is None:
+        refresh_task(name)
+        return _TASK_PENDING
+    if time.time() - hit[0] >= TASK_MAX_AGE_S:
+        refresh_task(name)
+    return hit[1]
 
 
 def status() -> dict:

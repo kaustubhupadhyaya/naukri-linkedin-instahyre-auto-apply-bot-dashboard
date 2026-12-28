@@ -249,6 +249,7 @@ def main() -> None:
         print(f"Port {port} is taken ({e}); another board is already running.", flush=True)
         return
     srv.daemon_threads = True
+    collect.warm_up()        # the task-state query runs in the background from launch, so no request waits on schtasks
     lispeed.start()          # the LinkedIn speed page reads a result computed in the background every 10 minutes
     print(f"Job board on http://127.0.0.1:{port}/", flush=True)
     srv.serve_forever()
